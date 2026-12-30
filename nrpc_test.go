@@ -262,6 +262,55 @@ func TestTimeout(t *testing.T) {
 	}
 }
 
+func TestCallNoResponders(t *testing.T) {
+	nc, err := nats.Connect(nrpc.NatsURL, nats.Timeout(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+
+	// No subscriber listens on this subject: NATS replies with an empty
+	// payload and a 'Status: 503' header. This must surface as
+	// nats.ErrNoResponders, not as a successful empty reply.
+	for _, encoding := range []string{"protobuf", "json"} {
+		t.Run(encoding, func(t *testing.T) {
+			var dm DummyMessage
+			err := nrpc.Call(
+				&DummyMessage{Foobar: "hello"}, &dm, nc,
+				"nrpc.test.noresponders", encoding, 5*time.Second,
+			)
+			if err != nats.ErrNoResponders {
+				t.Fatalf("Expected ErrNoResponders, got %v", err)
+			}
+		})
+	}
+}
+
+func TestPollNoResponders(t *testing.T) {
+	nc, err := nats.Connect(nrpc.NatsURL, nats.Timeout(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+
+	// Poll builds the request/reply exchange manually (PublishRequest +
+	// ChanSubscribe), so nats.go does not intercept the 'Status: 503'
+	// no-responders message. It must surface as nats.ErrNoResponders.
+	for _, encoding := range []string{"protobuf", "json"} {
+		t.Run(encoding, func(t *testing.T) {
+			var dm DummyMessage
+			err := nrpc.Poll(
+				&DummyMessage{Foobar: "hello"}, &dm, nc,
+				"nrpc.test.noresponders", encoding, 5*time.Second,
+				1, func() error { return nil },
+			)
+			if err != nats.ErrNoResponders {
+				t.Fatalf("Expected ErrNoResponders, got %v", err)
+			}
+		})
+	}
+}
+
 var (
 	encodingTestMsg = DummyMessage{Foobar: "hello"}
 	encodingTests   = []struct {

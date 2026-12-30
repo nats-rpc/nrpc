@@ -22,6 +22,14 @@ const (
 	noResponderStatus = "503"
 )
 
+// isNoResponders reports whether msg is the empty 503 status message that
+// NATS sends when no subscriber listens on the request subject. The empty
+// payload must not be mistaken for a valid empty (e.g. Void) reply: only
+// the Status header disambiguates.
+func isNoResponders(msg *nats.Msg) bool {
+	return len(msg.Data) == 0 && msg.Header.Get(statusHeader) == noResponderStatus
+}
+
 // ContextKey type for storing values into context.Context
 type ContextKey int
 
@@ -287,6 +295,9 @@ func Poll(
 	for {
 		select {
 		case msg := <-replyC:
+			if isNoResponders(msg) {
+				return nats.ErrNoResponders
+			}
 			replyCount++
 
 			data := msg.Data
