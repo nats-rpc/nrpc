@@ -193,6 +193,7 @@ func (h *{{.GetName}}Handler) Handler(msg *nats.Msg) {
 		ctx = h.ctx
 	}
 	request := nrpc.NewRequest(ctx, h.nc, msg.Subject, msg.Reply)
+	request.ApplyClientTimeout(msg.Header)
 	// extract method name & encoding from subject
 	{{ if ne 0 (len $pkgSubjectParams)}}pkgParams{{else}}_{{end -}},
 	{{- if ne 0 (len (GetServiceSubjectParams .))}} svcParams{{else}} _{{end -}}

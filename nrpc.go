@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,9 @@ import (
 const (
 	statusHeader      = "Status"
 	noResponderStatus = "503"
+	// TimeoutHeader carries the client timeout, in milliseconds, as specified
+	// in the NRPC specifications.
+	TimeoutHeader = "NRPC-Timeout"
 )
 
 // isNoResponders reports whether msg is the empty 503 status message that
@@ -46,6 +50,64 @@ type NatsConn interface {
 	ChanSubscribe(subj string, ch chan *nats.Msg) (*nats.Subscription, error)
 	Subscribe(subj string, handler nats.MsgHandler) (*nats.Subscription, error)
 	SubscribeSync(subj string) (*nats.Subscription, error)
+}
+
+// MsgConn is implemented by connections that support NATS headers and
+// message-based publish/request (e.g. *nats.Conn). It is used to add the
+// NRPC-Timeout header to requests; connections that do not implement it
+// fall back to header-less requests.
+type MsgConn interface {
+	PublishMsg(m *nats.Msg) error
+	RequestMsg(m *nats.Msg, timeout time.Duration) (*nats.Msg, error)
+}
+
+// GraceTimeout is the time a client keeps waiting after its timeout, to
+// account for transportation times and receive SERVERTIMEOUT errors from the
+// server. It should be greater than the maximum round-trip time. It can be
+// adjusted globally; the default covers most cases.
+var GraceTimeout = 200 * time.Millisecond
+
+// DefaultClientTimeout is the client deadline a server assumes when the
+// NRPC-Timeout header is absent, as specified.
+var DefaultClientTimeout = 5 * time.Second
+
+// timeoutHeader returns a header carrying the client timeout in milliseconds.
+func timeoutHeader(timeout time.Duration) nats.Header {
+	h := nats.Header{}
+	h.Set(TimeoutHeader, strconv.FormatInt(timeout.Milliseconds(), 10))
+	return h
+}
+
+// requestWithTimeout performs a request with the NRPC-Timeout header when the
+// connection supports headers. The client waits timeout + GraceTimeout, so it
+// can still receive replies and SERVERTIMEOUT errors during the grace period.
+func requestWithTimeout(nc NatsConn, subject string, data []byte, timeout time.Duration) (*nats.Msg, error) {
+	wait := timeout + GraceTimeout
+	if mc, ok := nc.(MsgConn); ok {
+		return mc.RequestMsg(&nats.Msg{
+			Subject: subject,
+			Data:    data,
+			Header:  timeoutHeader(timeout),
+		}, wait)
+	}
+	return nc.Request(subject, data, wait)
+}
+
+// publishWithTimeout publishes a request (with an optional reply subject)
+// with the NRPC-Timeout header when the connection supports headers.
+func publishWithTimeout(nc NatsConn, subject, reply string, data []byte, timeout time.Duration) error {
+	if mc, ok := nc.(MsgConn); ok {
+		return mc.PublishMsg(&nats.Msg{
+			Subject: subject,
+			Reply:   reply,
+			Data:    data,
+			Header:  timeoutHeader(timeout),
+		})
+	}
+	if reply != "" {
+		return nc.PublishRequest(subject, reply, data)
+	}
+	return nc.Publish(subject, data)
 }
 
 // ReplyInboxMaker returns a new inbox subject for a given nats connection.
@@ -233,13 +295,13 @@ func Call(req proto.Message, rep proto.Message, nc NatsConn, subject string, enc
 
 	// call
 	if _, noreply := rep.(*NoReply); noreply {
-		err := nc.Publish(subject, rawRequest)
+		err := publishWithTimeout(nc, subject, "", rawRequest, timeout)
 		if err != nil {
 			log.Printf("nrpc: nats publish failed: %v", err)
 		}
 		return err
 	}
-	msg, err := nc.Request(subject, rawRequest, timeout)
+	msg, err := requestWithTimeout(nc, subject, rawRequest, timeout)
 	if err != nil {
 		log.Printf("nrpc: nats request failed: %v", err)
 		return err
@@ -284,7 +346,7 @@ func Poll(
 		}
 	}()
 
-	if err := nc.PublishRequest(subject, reply, rawRequest); err != nil {
+	if err := publishWithTimeout(nc, subject, reply, rawRequest, timeout); err != nil {
 		log.Printf("nrpc: nats request failed: %v", err)
 		return err
 	}
@@ -342,6 +404,36 @@ func GetRequest(ctx context.Context) *Request {
 	return request
 }
 
+// ApplyClientTimeout reads the NRPC-Timeout header of an incoming request and
+// records the client timeout, in milliseconds. If the header is absent or
+// invalid, the server assumes DefaultClientTimeout, as specified.
+func (r *Request) ApplyClientTimeout(header nats.Header) {
+	r.clientTimeout = DefaultClientTimeout
+	if header == nil {
+		return
+	}
+	value := header.Get(TimeoutHeader)
+	if value == "" {
+		return
+	}
+	ms, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || ms <= 0 {
+		log.Printf("nrpc: invalid %s header value %q, using default %s",
+			TimeoutHeader, value, DefaultClientTimeout)
+		return
+	}
+	r.clientTimeout = time.Duration(ms) * time.Millisecond
+}
+
+// clientDeadlineExceeded reports whether the client timeout has expired.
+// Streamed replies are excluded: their liveness is governed by the heartbeat
+// mechanism, and the timeout value is an inactivity timeout on the client
+// side, not a total deadline.
+func (r *Request) clientDeadlineExceeded() bool {
+	return !r.StreamedReply() && r.clientTimeout > 0 &&
+		time.Since(r.CreatedAt) >= r.clientTimeout
+}
+
 // Request is a server-side incoming request
 type Request struct {
 	Context context.Context
@@ -360,6 +452,10 @@ type Request struct {
 
 	CreatedAt time.Time
 	StartedAt time.Time
+
+	// clientTimeout is the client timeout received in the NRPC-Timeout
+	// header; 0 means no client deadline was assumed (header absent).
+	clientTimeout time.Duration
 
 	Encoding     string
 	NoReply      bool
@@ -385,6 +481,17 @@ func (r *Request) Run() (msg proto.Message, replyError *Error) {
 	ctx := r.Context
 	if r.StreamedReply() {
 		ctx = r.StreamContext
+	} else if r.clientTimeout > 0 {
+		// Propagate the client timeout to the handler so it can cancel
+		// useless work. The deadline is counted from the request creation,
+		// not from the handler start (queueing time counts).
+		remaining := r.clientTimeout - time.Since(r.CreatedAt)
+		if remaining < 0 {
+			remaining = 0
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, remaining)
+		defer cancel()
 	}
 	ctx = context.WithValue(ctx, RequestContextKey, r)
 	msg, replyError = CaptureErrors(
@@ -400,12 +507,36 @@ func (r *Request) RunAndReply() {
 	// In case RunAndReply was called directly, we may need to initialize the
 	// streamed reply
 	r.setupStreamedReply()
+	if r.clientDeadlineExceeded() {
+		// The client timeout expired before the handler could run: per spec,
+		// do no useless work and send no reply.
+		log.Printf("%s: client timeout expired, request dropped", r.MethodName)
+		if r.AfterReply != nil {
+			r.AfterReply(r, false, true)
+		}
+		return
+	}
 	resp, replyError := r.Run()
 	if replyError != nil {
 		failed = true
 		log.Printf("%s handler failed: %s", r.MethodName, replyError)
 	}
-	if !r.NoReply {
+	if r.clientDeadlineExceeded() {
+		if !r.NoReply && replyError != nil {
+			// The handler was canceled (or failed) because the timeout was
+			// reached: per spec, send a single SERVERTIMEOUT error instead of
+			// a normal reply (best effort, the client may have left).
+			if err := r.SendReply(nil, &Error{
+				Type:    Error_SERVERTIMEOUT,
+				Message: "handler took too long",
+			}); err != nil {
+				replyFailed = true
+				log.Printf("%s failed to publish the timeout error: %s", r.MethodName, err)
+			}
+		} else {
+			log.Printf("%s: client timeout expired, reply not sent", r.MethodName)
+		}
+	} else if !r.NoReply {
 		if err := r.SendReply(resp, replyError); err != nil {
 			replyFailed = true
 			log.Printf("%s failed to publish the response: %s", r.MethodName, err)
@@ -663,7 +794,7 @@ func StreamCall(ctx context.Context, nc NatsConn, subject string, req proto.Mess
 		return nil, err
 	}
 
-	if err := nc.PublishRequest(subject, reply, rawRequest); err != nil {
+	if err := publishWithTimeout(nc, subject, reply, rawRequest, timeout); err != nil {
 		streamSub.stop()
 		return nil, err
 	}
