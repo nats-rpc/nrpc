@@ -85,6 +85,7 @@ func (h *SvcCustomSubjectHandler) Handler(msg *nats.Msg) {
 		ctx = h.ctx
 	}
 	request := nrpc.NewRequest(ctx, h.nc, msg.Subject, msg.Reply)
+	request.ApplyClientTimeout(msg.Header)
 	// extract method name & encoding from subject
 	pkgParams, _, name, tail, err := nrpc.ParseSubject(
 		"root", 1, "custom_subject", 0, msg.Subject)
@@ -475,6 +476,7 @@ func (h *SvcSubjectParamsHandler) Handler(msg *nats.Msg) {
 		ctx = h.ctx
 	}
 	request := nrpc.NewRequest(ctx, h.nc, msg.Subject, msg.Reply)
+	request.ApplyClientTimeout(msg.Header)
 	// extract method name & encoding from subject
 	pkgParams, svcParams, name, tail, err := nrpc.ParseSubject(
 		"root", 1, "svcsubjectparams", 1, msg.Subject)

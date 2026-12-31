@@ -112,6 +112,7 @@ func (h *GreeterHandler) Handler(msg *nats.Msg) {
 		ctx = h.ctx
 	}
 	request := nrpc.NewRequest(ctx, h.nc, msg.Subject, msg.Reply)
+	request.ApplyClientTimeout(msg.Header)
 	// extract method name & encoding from subject
 	_, _, name, tail, err := nrpc.ParseSubject(
 		"", 0, "Greeter", 0, msg.Subject)

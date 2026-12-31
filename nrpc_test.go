@@ -245,9 +245,10 @@ func TestTimeout(t *testing.T) {
 
 	subn, err := nc.Subscribe("foo.*", func(m *nats.Msg) {
 		time.Sleep(time.Second)
-		if err := nrpc.Publish(&DummyMessage{Foobar: "world"}, nil, nc, m.Reply, "protobuf"); err != nil {
-			t.Fatal(err)
-		}
+		// The client has timed out and the connection may be closed by now:
+		// this handler runs in its own goroutine, possibly after the test has
+		// completed, so it must not call t.Fatal. Ignore the publish error.
+		_ = nrpc.Publish(&DummyMessage{Foobar: "world"}, nil, nc, m.Reply, "protobuf")
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -309,6 +310,356 @@ func TestPollNoResponders(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTimeoutHeaderSent(t *testing.T) {
+	nc, err := nats.Connect(nrpc.NatsURL, nats.Timeout(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+
+	t.Run("Call", func(t *testing.T) {
+		gotHeader := make(chan string, 1)
+		subn, err := nc.Subscribe("foo.timeout.call", func(m *nats.Msg) {
+			gotHeader <- m.Header.Get(nrpc.TimeoutHeader)
+			if err := nrpc.Publish(&DummyMessage{Foobar: "world"}, nil, nc, m.Reply, "protobuf"); err != nil {
+				t.Error(err)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer subn.Unsubscribe()
+
+		var dm DummyMessage
+		if err := nrpc.Call(
+			&DummyMessage{Foobar: "hello"}, &dm, nc,
+			"foo.timeout.call", "protobuf", 1500*time.Millisecond,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if h := <-gotHeader; h != "1500" {
+			t.Errorf("Expected NRPC-Timeout=1500, got %q", h)
+		}
+	})
+
+	t.Run("NoReply", func(t *testing.T) {
+		gotHeader := make(chan string, 1)
+		subn, err := nc.Subscribe("foo.timeout.noreply", func(m *nats.Msg) {
+			gotHeader <- m.Header.Get(nrpc.TimeoutHeader)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer subn.Unsubscribe()
+
+		if err := nrpc.Call(
+			&DummyMessage{Foobar: "hello"}, &nrpc.NoReply{}, nc,
+			"foo.timeout.noreply", "protobuf", 5*time.Second,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if h := <-gotHeader; h != "5000" {
+			t.Errorf("Expected NRPC-Timeout=5000, got %q", h)
+		}
+	})
+
+	t.Run("Poll", func(t *testing.T) {
+		gotHeader := make(chan string, 1)
+		subn, err := nc.Subscribe("foo.timeout.poll", func(m *nats.Msg) {
+			gotHeader <- m.Header.Get(nrpc.TimeoutHeader)
+			if err := nrpc.Publish(&DummyMessage{Foobar: "world"}, nil, nc, m.Reply, "protobuf"); err != nil {
+				t.Error(err)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer subn.Unsubscribe()
+
+		var dm DummyMessage
+		if err := nrpc.Poll(
+			&DummyMessage{Foobar: "hello"}, &dm, nc,
+			"foo.timeout.poll", "protobuf", 5*time.Second,
+			1, func() error { return nil },
+		); err != nil {
+			t.Fatal(err)
+		}
+		if h := <-gotHeader; h != "5000" {
+			t.Errorf("Expected NRPC-Timeout=5000, got %q", h)
+		}
+	})
+
+	t.Run("StreamCall", func(t *testing.T) {
+		gotHeader := make(chan string, 1)
+		subn, err := nc.Subscribe("foo.timeout.stream", func(m *nats.Msg) {
+			gotHeader <- m.Header.Get(nrpc.TimeoutHeader)
+			if err := nrpc.Publish(
+				nil, &nrpc.Error{Type: nrpc.Error_EOS, MsgCount: 0},
+				nc, m.Reply, "protobuf",
+			); err != nil {
+				t.Error(err)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer subn.Unsubscribe()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sub, err := nrpc.StreamCall(
+			ctx, nc, "foo.timeout.stream", &DummyMessage{}, "protobuf", 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dm DummyMessage
+		if err := sub.Next(&dm); err != nrpc.ErrEOS {
+			t.Fatalf("Expected EOS, got %v", err)
+		}
+		if h := <-gotHeader; h != "5000" {
+			t.Errorf("Expected NRPC-Timeout=5000, got %q", h)
+		}
+	})
+}
+
+func TestServerClientTimeout(t *testing.T) {
+	nc, err := nats.Connect(nrpc.NatsURL, nats.Timeout(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+
+	newRequest := func(replySubject string, handler func(context.Context) (proto.Message, error)) *nrpc.Request {
+		r := nrpc.NewRequest(context.Background(), nc, "test.subject", replySubject)
+		r.Encoding = "protobuf"
+		r.MethodName = "testMethod"
+		r.Handler = handler
+		return r
+	}
+	subscribeReply := func(t *testing.T, subject string) chan *nats.Msg {
+		ch := make(chan *nats.Msg, 10)
+		sub, err := nc.ChanSubscribe(subject, ch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { sub.Unsubscribe() })
+		return ch
+	}
+	expectNoReply := func(t *testing.T, ch chan *nats.Msg, wait time.Duration) {
+		t.Helper()
+		select {
+		case m := <-ch:
+			t.Fatalf("Expected no reply, got %v", m.Data)
+		case <-time.After(wait):
+		}
+	}
+	expectReply := func(t *testing.T, ch chan *nats.Msg) DummyMessage {
+		t.Helper()
+		select {
+		case m := <-ch:
+			var dm DummyMessage
+			if err := nrpc.Unmarshal("protobuf", m.Data, &dm); err != nil {
+				t.Fatal(err)
+			}
+			return dm
+		case <-time.After(2 * time.Second):
+			t.Fatal("Expected a reply, got nothing")
+			return DummyMessage{}
+		}
+	}
+	expectErrorReply := func(t *testing.T, ch chan *nats.Msg) *nrpc.Error {
+		t.Helper()
+		select {
+		case m := <-ch:
+			var dm DummyMessage
+			err := nrpc.UnmarshalResponse("protobuf", m.Data, &dm)
+			nrpcErr, ok := err.(*nrpc.Error)
+			if !ok {
+				t.Fatalf("Expected a nrpc.Error reply, got %v", err)
+			}
+			return nrpcErr
+		case <-time.After(2 * time.Second):
+			t.Fatal("Expected an error reply, got nothing")
+			return nil
+		}
+	}
+	okHandler := func(ctx context.Context) (proto.Message, error) {
+		return &DummyMessage{Foobar: "world"}, nil
+	}
+
+	t.Run("ReplyWithinTimeout", func(t *testing.T) {
+		ch := subscribeReply(t, "reply.within")
+		r := newRequest("reply.within", okHandler)
+		h := nats.Header{}
+		h.Set(nrpc.TimeoutHeader, "5000")
+		r.ApplyClientTimeout(h)
+		r.RunAndReply()
+		if dm := expectReply(t, ch); dm.Foobar != "world" {
+			t.Errorf("Wrong response: %q", dm.Foobar)
+		}
+	})
+
+	t.Run("NoHeaderDefaultDeadline", func(t *testing.T) {
+		ch := subscribeReply(t, "reply.noheader")
+		r := newRequest("reply.noheader", func(ctx context.Context) (proto.Message, error) {
+			time.Sleep(150 * time.Millisecond)
+			return &DummyMessage{Foobar: "world"}, nil
+		})
+		r.ApplyClientTimeout(nil)
+		r.RunAndReply()
+		// The default deadline (5s) is well above 150ms: the reply is sent.
+		if dm := expectReply(t, ch); dm.Foobar != "world" {
+			t.Errorf("Wrong response: %q", dm.Foobar)
+		}
+	})
+
+	t.Run("DefaultDeadlineApplies", func(t *testing.T) {
+		// An absent header means the server assumes DefaultClientTimeout.
+		oldDefault := nrpc.DefaultClientTimeout
+		nrpc.DefaultClientTimeout = 100 * time.Millisecond
+		defer func() { nrpc.DefaultClientTimeout = oldDefault }()
+
+		ch := subscribeReply(t, "reply.default")
+		r := newRequest("reply.default", func(ctx context.Context) (proto.Message, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		r.ApplyClientTimeout(nil)
+		r.RunAndReply()
+		if nrpcErr := expectErrorReply(t, ch); nrpcErr.Type != nrpc.Error_SERVERTIMEOUT {
+			t.Errorf("Expected SERVERTIMEOUT, got %s", nrpcErr.Type)
+		}
+	})
+
+	t.Run("InvalidHeaderUsesDefault", func(t *testing.T) {
+		ch := subscribeReply(t, "reply.invalid")
+		r := newRequest("reply.invalid", okHandler)
+		h := nats.Header{}
+		h.Set(nrpc.TimeoutHeader, "abc")
+		r.ApplyClientTimeout(h)
+		r.RunAndReply()
+		if dm := expectReply(t, ch); dm.Foobar != "world" {
+			t.Errorf("Wrong response: %q", dm.Foobar)
+		}
+	})
+
+	t.Run("ExpiredBeforeRun", func(t *testing.T) {
+		ch := subscribeReply(t, "reply.expired")
+		handlerRan := false
+		r := newRequest("reply.expired", func(ctx context.Context) (proto.Message, error) {
+			handlerRan = true
+			return &DummyMessage{Foobar: "world"}, nil
+		})
+		h := nats.Header{}
+		h.Set(nrpc.TimeoutHeader, "50")
+		r.ApplyClientTimeout(h)
+		// Simulate time spent queueing before the handler runs.
+		time.Sleep(100 * time.Millisecond)
+		r.RunAndReply()
+		if handlerRan {
+			t.Error("Handler should not have run after the client timeout")
+		}
+		expectNoReply(t, ch, 200*time.Millisecond)
+	})
+
+	t.Run("HandlerCanceledAtDeadline", func(t *testing.T) {
+		ch := subscribeReply(t, "reply.canceled")
+		r := newRequest("reply.canceled", func(ctx context.Context) (proto.Message, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		h := nats.Header{}
+		h.Set(nrpc.TimeoutHeader, "100")
+		r.ApplyClientTimeout(h)
+		start := time.Now()
+		r.RunAndReply()
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("Handler was not canceled at the deadline, took %s", elapsed)
+		}
+		// The normal reply is suppressed, but a SERVERTIMEOUT error is sent.
+		if nrpcErr := expectErrorReply(t, ch); nrpcErr.Type != nrpc.Error_SERVERTIMEOUT {
+			t.Errorf("Expected SERVERTIMEOUT, got %s", nrpcErr.Type)
+		}
+	})
+
+	t.Run("SlowHandlerReplyDropped", func(t *testing.T) {
+		ch := subscribeReply(t, "reply.slow")
+		r := newRequest("reply.slow", func(ctx context.Context) (proto.Message, error) {
+			time.Sleep(300 * time.Millisecond)
+			return &DummyMessage{Foobar: "world"}, nil
+		})
+		h := nats.Header{}
+		h.Set(nrpc.TimeoutHeader, "100")
+		r.ApplyClientTimeout(h)
+		r.RunAndReply()
+		expectNoReply(t, ch, 200*time.Millisecond)
+	})
+}
+
+func TestCallServerTimeout(t *testing.T) {
+	nc, err := nats.Connect(nrpc.NatsURL, nats.Timeout(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+
+	newServer := func(t *testing.T, subject string, handler func(context.Context) (proto.Message, error)) {
+		subn, err := nc.Subscribe(subject, func(m *nats.Msg) {
+			r := nrpc.NewRequest(context.Background(), nc, m.Subject, m.Reply)
+			r.Encoding = "protobuf"
+			r.MethodName = "testMethod"
+			r.ApplyClientTimeout(m.Header)
+			r.Handler = handler
+			r.RunAndReply()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { subn.Unsubscribe() })
+	}
+
+	t.Run("ReceivesServerTimeoutWithinGrace", func(t *testing.T) {
+		newServer(t, "foo.grace.hit", func(ctx context.Context) (proto.Message, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		var dm DummyMessage
+		err := nrpc.Call(
+			&DummyMessage{Foobar: "hello"}, &dm, nc,
+			"foo.grace.hit", "protobuf", 100*time.Millisecond,
+		)
+		nrpcErr, ok := err.(*nrpc.Error)
+		if !ok {
+			t.Fatalf("Expected a nrpc.Error, got %v", err)
+		}
+		if nrpcErr.Type != nrpc.Error_SERVERTIMEOUT {
+			t.Errorf("Expected SERVERTIMEOUT, got %s", nrpcErr.Type)
+		}
+	})
+
+	t.Run("GraceDoesNotWaitIndefinitely", func(t *testing.T) {
+		// The handler ignores its context and answers after 500ms, beyond
+		// timeout (100ms) + grace (200ms): the client must give up with a
+		// plain nats timeout, around 300ms.
+		newServer(t, "foo.grace.miss", func(ctx context.Context) (proto.Message, error) {
+			time.Sleep(500 * time.Millisecond)
+			return &DummyMessage{Foobar: "world"}, nil
+		})
+		start := time.Now()
+		var dm DummyMessage
+		err := nrpc.Call(
+			&DummyMessage{Foobar: "hello"}, &dm, nc,
+			"foo.grace.miss", "protobuf", 100*time.Millisecond,
+		)
+		if err == nil || err.Error() != "nats: timeout" {
+			t.Fatalf("Expected nats timeout, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 450*time.Millisecond {
+			t.Errorf("Call took %s, expected ~timeout+grace (300ms)", elapsed)
+		}
+	})
 }
 
 var (
